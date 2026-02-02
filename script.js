@@ -577,19 +577,20 @@ function escapeHtml(str) {
     return div.innerHTML;
 }
 
-// ==================== EXCEL EXPORT ====================
+// ==================== EXCEL EXPORT (Styled HTML Table) ====================
 function exportToExcel() {
     if (!currentJson) { showToast('No JSON data to export'); return; }
 
     // Smart detection: if JSON is an object with a single array property, use that array
     let data = currentJson;
+    let sheetName = 'Data';
+
     if (!Array.isArray(data) && typeof data === 'object') {
         const keys = Object.keys(data);
-        // Check if there's a main array to export
         const arrayKey = keys.find(k => Array.isArray(data[k]) && data[k].length > 0);
         if (arrayKey) {
             data = data[arrayKey];
-            showToast(`Exporting "${arrayKey}" array...`);
+            sheetName = arrayKey;
         } else {
             data = [data];
         }
@@ -598,33 +599,149 @@ function exportToExcel() {
     if (!Array.isArray(data)) data = [data];
     if (data.length === 0) { showToast('No data to export'); return; }
 
-    // Flatten nested objects and collect all headers
+    // Flatten nested objects
     const flatData = data.map(item => flattenObject(item));
-    const allHeaders = [...new Set(flatData.flatMap(obj => Object.keys(obj)))];
+    const headers = [...new Set(flatData.flatMap(obj => Object.keys(obj)))];
 
-    // Create CSV content with proper Excel formatting
-    let csv = '\uFEFF'; // BOM for Excel UTF-8 support
-    csv += allHeaders.map(h => escapeCSV(h)).join(',') + '\n';
+    // Create styled HTML table
+    const html = generateStyledExcelHTML(headers, flatData, sheetName);
 
-    flatData.forEach(row => {
-        csv += allHeaders.map(header => {
-            const value = row[header];
-            if (value === undefined || value === null) return '';
-            return escapeCSV(String(value));
-        }).join(',') + '\n';
-    });
-
-    // Download as CSV (Excel compatible)
-    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+    // Download as .xls (Excel will open HTML tables)
+    const blob = new Blob([html], { type: 'application/vnd.ms-excel;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
     link.href = url;
-    link.download = `json_export_${new Date().toISOString().slice(0, 10)}.csv`;
+    link.download = `json_export_${new Date().toISOString().slice(0, 10)}.xls`;
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
     URL.revokeObjectURL(url);
-    showToast('Excel file exported successfully!');
+    showToast(`Exported ${flatData.length} records to Excel!`);
+}
+
+function generateStyledExcelHTML(headers, data, title) {
+    return `
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="UTF-8">
+    <style>
+        table {
+            border-collapse: collapse;
+            font-family: 'Segoe UI', Tahoma, sans-serif;
+            font-size: 11pt;
+        }
+        th {
+            background-color: #4472C4;
+            color: #FFFFFF;
+            font-weight: bold;
+            text-align: center;
+            padding: 10px 15px;
+            border: 1px solid #2F528F;
+        }
+        td {
+            padding: 8px 12px;
+            border: 1px solid #B4C6E7;
+        }
+        tr:nth-child(even) td {
+            background-color: #D6DCE5;
+        }
+        tr:nth-child(odd) td {
+            background-color: #FFFFFF;
+        }
+        tr:hover td {
+            background-color: #BDD7EE;
+        }
+        .number {
+            text-align: right;
+            color: #2F528F;
+        }
+        .boolean-true {
+            color: #2E7D32;
+            font-weight: bold;
+        }
+        .boolean-false {
+            color: #C62828;
+            font-weight: bold;
+        }
+        .null {
+            color: #9E9E9E;
+            font-style: italic;
+        }
+        .title {
+            font-size: 14pt;
+            font-weight: bold;
+            color: #1F4E79;
+            padding: 10px 0;
+        }
+    </style>
+</head>
+<body>
+    <div class="title">${escapeHtmlForExcel(title)} - ${data.length} Records</div>
+    <table>
+        <thead>
+            <tr>
+                <th>#</th>
+                ${headers.map(h => `<th>${escapeHtmlForExcel(formatKeyName(h))}</th>`).join('')}
+            </tr>
+        </thead>
+        <tbody>
+            ${data.map((row, idx) => `
+                <tr>
+                    <td style="background-color:#F2F2F2; text-align:center; font-weight:bold;">${idx + 1}</td>
+                    ${headers.map(h => {
+        const val = row[h];
+        if (val === undefined || val === null) {
+            return `<td class="null">—</td>`;
+        } else if (typeof val === 'boolean') {
+            return `<td class="boolean-${val}">${val ? '✓ Yes' : '✗ No'}</td>`;
+        } else if (typeof val === 'number') {
+            return `<td class="number">${val}</td>`;
+        } else {
+            return `<td>${escapeHtmlForExcel(String(val))}</td>`;
+        }
+    }).join('')}
+                </tr>
+            `).join('')}
+        </tbody>
+    </table>
+</body>
+</html>`;
+}
+
+function escapeHtmlForExcel(str) {
+    return String(str)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+}
+
+// CSV fallback if SheetJS not loaded
+function exportToCSV() {
+    let data = currentJson;
+    if (!Array.isArray(data) && typeof data === 'object') {
+        const keys = Object.keys(data);
+        const arrayKey = keys.find(k => Array.isArray(data[k]) && data[k].length > 0);
+        if (arrayKey) data = data[arrayKey];
+        else data = [data];
+    }
+    if (!Array.isArray(data)) data = [data];
+
+    const flatData = data.map(item => flattenObject(item));
+    const headers = [...new Set(flatData.flatMap(obj => Object.keys(obj)))];
+
+    let csv = '\uFEFF' + headers.map(h => escapeCSV(h)).join(',') + '\n';
+    flatData.forEach(row => {
+        csv += headers.map(h => escapeCSV(String(row[h] ?? ''))).join(',') + '\n';
+    });
+
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+    const link = document.createElement('a');
+    link.href = URL.createObjectURL(blob);
+    link.download = `json_export_${new Date().toISOString().slice(0, 10)}.csv`;
+    link.click();
+    showToast('Exported as CSV (fallback)');
 }
 
 function flattenObject(obj, prefix = '') {
@@ -634,7 +751,6 @@ function flattenObject(obj, prefix = '') {
         if (value !== null && typeof value === 'object' && !Array.isArray(value)) {
             Object.assign(result, flattenObject(value, newKey));
         } else if (Array.isArray(value)) {
-            // For arrays with simple values, join them
             if (value.every(v => typeof v !== 'object' || v === null)) {
                 result[newKey] = value.join('; ');
             } else {
