@@ -17,6 +17,7 @@ const collapseAllBtn = document.getElementById('collapseAllBtn');
 const treeViewBtn = document.getElementById('treeViewBtn');
 const cardViewBtn = document.getElementById('cardViewBtn');
 const exportExcelBtn = document.getElementById('exportExcelBtn');
+const exportHtmlBtn = document.getElementById('exportHtmlBtn');
 const toast = document.getElementById('toast');
 
 // State
@@ -25,6 +26,7 @@ let currentView = 'tree'; // 'tree' or 'card'
 let lazyMode = false; // true when last render was from worker (lazy tree)
 let pendingCopy = false;
 let pendingExportPrep = false;
+let pendingExportFormat = 'excel'; // 'excel' | 'html'
 
 // Web Worker for off-thread parse + lazy children
 const worker = new Worker('worker.js');
@@ -71,7 +73,7 @@ worker.onmessage = (e) => {
     }
     if (msg.type === 'EXPORT_DATA') {
         pendingExportPrep = false;
-        exportExcelFromWorker(msg);
+        exportTableFromWorker(msg, pendingExportFormat);
         return;
     }
 };
@@ -88,7 +90,8 @@ function init() {
     collapseAllBtn.addEventListener('click', collapseAll);
     treeViewBtn.addEventListener('click', () => switchView('tree'));
     cardViewBtn.addEventListener('click', () => switchView('card'));
-    if (exportExcelBtn) exportExcelBtn.addEventListener('click', exportToExcel);
+    if (exportExcelBtn) exportExcelBtn.addEventListener('click', () => exportTable('excel'));
+    if (exportHtmlBtn) exportHtmlBtn.addEventListener('click', () => exportTable('html'));
     jsonInput.addEventListener('paste', () => setTimeout(parseAndRender, 0));
 }
 
@@ -762,10 +765,11 @@ function escapeHtml(str) {
     return div.innerHTML;
 }
 
-const EXPORT_ROW_LIMIT = 20000;
+const EXPORT_ROW_LIMIT = 50000; // Cap to avoid Excel slowdown; 32k–50k rows usually fine
 
-// ==================== EXCEL EXPORT (Styled HTML Table) ====================
-function exportToExcel() {
+// ==================== EXPORT (Excel .xls or HTML .html) ====================
+function exportTable(format) {
+    pendingExportFormat = format; // 'excel' | 'html'
     if (lazyMode) {
         pendingExportPrep = true;
         worker.postMessage({ type: 'EXPORT_PREP' });
@@ -794,32 +798,34 @@ function exportToExcel() {
     const flatData = data.map(item => flattenObject(item)).slice(0, EXPORT_ROW_LIMIT);
     const headers = [...new Set(flatData.flatMap(obj => Object.keys(obj)))];
     const html = generateStyledExcelHTML(headers, flatData, sheetName, data.length);
-    downloadExcelBlob(html);
+    downloadExportBlob(html, format);
     if (data.length > EXPORT_ROW_LIMIT) {
         showToast(`Exported first ${EXPORT_ROW_LIMIT} of ${data.length} records`);
     } else {
-        showToast(`Exported ${flatData.length} records to Excel!`);
+        showToast(format === 'excel' ? `Exported ${flatData.length} records to Excel!` : `Exported ${flatData.length} records as HTML!`);
     }
 }
 
-function exportExcelFromWorker(msg) {
+function exportTableFromWorker(msg, format) {
     const { sheetName, headers, rows, totalRows } = msg;
     if (!rows || rows.length === 0) { showToast('No data to export'); return; }
     const html = generateStyledExcelHTML(headers, rows, sheetName, totalRows);
-    downloadExcelBlob(html);
+    downloadExportBlob(html, format);
     if (totalRows > EXPORT_ROW_LIMIT) {
         showToast(`Exported first ${EXPORT_ROW_LIMIT} of ${totalRows} records`);
     } else {
-        showToast(`Exported ${rows.length} records to Excel!`);
+        showToast(format === 'excel' ? `Exported ${rows.length} records to Excel!` : `Exported ${rows.length} records as HTML!`);
     }
 }
 
-function downloadExcelBlob(html) {
-    const blob = new Blob([html], { type: 'text/html;charset=utf-8' });
+function downloadExportBlob(html, format) {
+    const date = new Date().toISOString().slice(0, 10);
+    const isExcel = format === 'excel';
+    const blob = new Blob([html], { type: isExcel ? 'application/vnd.ms-excel;charset=utf-8' : 'text/html;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
     link.href = url;
-    link.download = `json_export_${new Date().toISOString().slice(0, 10)}.html`;
+    link.download = `json_export_${date}.${isExcel ? 'xls' : 'html'}`;
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);

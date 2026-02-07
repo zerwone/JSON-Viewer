@@ -74,7 +74,7 @@ function flattenObject(obj, prefix = "") {
   return result;
 }
 
-const EXPORT_ROW_LIMIT = 20000;
+const EXPORT_ROW_LIMIT = 50000; // Cap to avoid Excel slowdown; 32k–50k rows usually fine
 
 self.onmessage = (e) => {
   const msg = e.data;
