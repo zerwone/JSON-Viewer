@@ -22,9 +22,64 @@ const toast = document.getElementById('toast');
 // State
 let currentJson = null;
 let currentView = 'tree'; // 'tree' or 'card'
+let lazyMode = false; // true when last render was from worker (lazy tree)
+let pendingCopy = false;
+let pendingExportPrep = false;
+
+// Web Worker for off-thread parse + lazy children
+const worker = new Worker('worker.js');
+let workerReady = false;
+
+worker.onmessage = (e) => {
+    const msg = e.data;
+    if (msg.type === 'ERROR') {
+        showError(new Error(msg.message));
+        workerReady = false;
+        lazyMode = false;
+        return;
+    }
+    if (msg.type === 'READY') {
+        workerReady = true;
+        lazyMode = true;
+        currentJson = null; // full data lives in worker
+        if (msg.root) {
+            renderLazyRoot(msg.root);
+            statsElement.innerHTML = `<span>Root: ${msg.root.kind} ${msg.root.preview}</span>`;
+        }
+        return;
+    }
+    if (msg.type === 'CHILDREN_RESULT') {
+        fillLazyChildren(msg.path, msg);
+        return;
+    }
+    if (msg.type === 'RESET_DONE') {
+        workerReady = false;
+        lazyMode = false;
+        return;
+    }
+    if (msg.type === 'FORMATTED') {
+        if (msg.text.length < 500_000) jsonInput.value = msg.text;
+        else showToast('Formatted (output too large to show in input)');
+        return;
+    }
+    if (msg.type === 'FULL') {
+        if (pendingCopy) {
+            pendingCopy = false;
+            navigator.clipboard.writeText(msg.text).then(() => showToast('Copied to clipboard!')).catch(() => showToast('Failed to copy'));
+        }
+        return;
+    }
+    if (msg.type === 'EXPORT_DATA') {
+        pendingExportPrep = false;
+        exportExcelFromWorker(msg);
+        return;
+    }
+};
 
 function init() {
-    jsonInput.addEventListener('input', debounce(parseAndRender, 300));
+    jsonInput.addEventListener('input', debounce(() => {
+        if (jsonInput.value.length < 200_000) parseAndRender();
+    }, 300));
     fileInput.addEventListener('change', handleFileUpload);
     formatBtn.addEventListener('click', formatInput);
     clearBtn.addEventListener('click', clearAll);
@@ -47,6 +102,10 @@ function debounce(func, wait) {
 }
 
 function switchView(view) {
+    if (lazyMode && view === 'card') {
+        showToast('Card view is not available for large JSON. Use Tree view.');
+        return;
+    }
     currentView = view;
     treeViewBtn.classList.toggle('active', view === 'tree');
     cardViewBtn.classList.toggle('active', view === 'card');
@@ -60,13 +119,16 @@ function parseAndRender() {
     const input = jsonInput.value.trim();
     errorMessage.classList.remove('visible');
     errorMessage.textContent = '';
-    if (!input) { showPlaceholder(); statsElement.innerHTML = ''; currentJson = null; return; }
-    try {
-        currentJson = JSON.parse(input);
-        if (currentView === 'tree') renderJsonTree(currentJson);
-        else renderCardView(currentJson);
-        updateStats(currentJson);
-    } catch (error) { showError(error); currentJson = null; }
+    if (!input) {
+        showPlaceholder();
+        statsElement.innerHTML = '';
+        currentJson = null;
+        lazyMode = false;
+        worker.postMessage({ type: 'RESET' });
+        return;
+    }
+    showToast('Parsing in background…');
+    worker.postMessage({ type: 'LOAD', text: input });
 }
 
 function showError(error) {
@@ -206,6 +268,129 @@ function formatValue(value) {
     if (value === null) return 'null';
     if (typeof value === 'string') return `"${value}"`;
     return String(value);
+}
+
+// ==================== LAZY TREE (Worker-based, expand on demand) ====================
+function renderLazyRoot(rootInfo) {
+    jsonViewer.innerHTML = '';
+    const tree = document.createElement('ul');
+    tree.className = 'json-tree';
+    const li = createLazyNode([], null, rootInfo);
+    tree.appendChild(li);
+    jsonViewer.appendChild(tree);
+}
+
+function createLazyNode(path, key, nodeInfo) {
+    const li = document.createElement('li');
+    li.className = 'json-item';
+    const line = document.createElement('div');
+    line.className = 'json-line';
+    const isContainer = nodeInfo.kind === 'array' || nodeInfo.kind === 'object';
+
+    if (isContainer) {
+        const toggleBtn = document.createElement('button');
+        toggleBtn.className = 'json-toggle';
+        toggleBtn.textContent = '▶';
+        line.appendChild(toggleBtn);
+
+        if (key !== null) {
+            const k = document.createElement('span');
+            k.className = 'json-key';
+            k.textContent = typeof key === 'number' ? `[${key}]` : `"${key}"`;
+            line.appendChild(k);
+            const colon = document.createElement('span');
+            colon.className = 'json-colon';
+            colon.textContent = ': ';
+            line.appendChild(colon);
+        }
+        const bracket = document.createElement('span');
+        bracket.className = 'json-bracket open';
+        bracket.textContent = nodeInfo.kind === 'array' ? '[' : '{';
+        line.appendChild(bracket);
+        const count = document.createElement('span');
+        count.className = 'json-count';
+        count.textContent = nodeInfo.preview;
+        line.appendChild(count);
+        li.appendChild(line);
+
+        const children = document.createElement('ul');
+        children.className = 'json-children collapsed';
+        children.dataset.path = JSON.stringify(path);
+        li.appendChild(children);
+
+        let loaded = false;
+        toggleBtn.addEventListener('click', () => {
+            const collapsed = children.classList.toggle('collapsed');
+            toggleBtn.textContent = collapsed ? '▶' : '▼';
+            if (!collapsed && !loaded) {
+                loaded = true;
+                children.innerHTML = '<li class="json-item"><div class="json-line">Loading…</div></li>';
+                worker.postMessage({ type: 'CHILDREN', path, offset: 0, limit: 200 });
+            }
+        });
+    } else {
+        const spacer = document.createElement('span');
+        spacer.style.width = '18px';
+        spacer.style.display = 'inline-block';
+        line.appendChild(spacer);
+        if (key !== null) {
+            const k = document.createElement('span');
+            k.className = 'json-key';
+            k.textContent = typeof key === 'number' ? `[${key}]` : `"${key}"`;
+            line.appendChild(k);
+            const colon = document.createElement('span');
+            colon.className = 'json-colon';
+            colon.textContent = ': ';
+            line.appendChild(colon);
+        }
+        const v = document.createElement('span');
+        v.className = `json-value ${nodeInfo.type || 'unknown'}`;
+        v.textContent = formatValue(nodeInfo.value);
+        line.appendChild(v);
+        li.appendChild(line);
+    }
+    return li;
+}
+
+function fillLazyChildren(path, payload) {
+    const pathStr = JSON.stringify(path);
+    const container = document.querySelector(`.json-children[data-path='${CSS.escape(pathStr)}']`);
+    if (!container) return;
+
+    const isAppend = payload.offset > 0;
+    if (isAppend) {
+        const loadMoreLi = container.querySelector('li:last-child');
+        if (loadMoreLi && loadMoreLi.querySelector('.load-more-btn')) loadMoreLi.remove();
+    } else {
+        container.innerHTML = '';
+    }
+
+    payload.items.forEach((child) => {
+        const childPath = [...path, child.key];
+        container.appendChild(createLazyNode(childPath, child.key, child));
+    });
+
+    if (payload.hasMore) {
+        const more = document.createElement('button');
+        more.className = 'btn btn-secondary load-more-btn';
+        more.textContent = `Load more (${payload.offset + payload.limit} / ${payload.total})`;
+        more.addEventListener('click', () => {
+            more.disabled = true;
+            worker.postMessage({
+                type: 'CHILDREN',
+                path,
+                offset: payload.offset + payload.limit,
+                limit: 200
+            });
+        });
+        const li = document.createElement('li');
+        li.className = 'json-item';
+        const div = document.createElement('div');
+        div.className = 'json-line';
+        div.appendChild(more);
+        li.appendChild(div);
+        container.appendChild(li);
+    }
 }
 
 // ==================== CARD VIEW ====================
@@ -577,14 +762,22 @@ function escapeHtml(str) {
     return div.innerHTML;
 }
 
+const EXPORT_ROW_LIMIT = 20000;
+
 // ==================== EXCEL EXPORT (Styled HTML Table) ====================
 function exportToExcel() {
-    if (!currentJson) { showToast('No JSON data to export'); return; }
+    if (lazyMode) {
+        pendingExportPrep = true;
+        worker.postMessage({ type: 'EXPORT_PREP' });
+        return;
+    }
+    if (!currentJson) {
+        showToast('No JSON data to export');
+        return;
+    }
 
-    // Smart detection: if JSON is an object with a single array property, use that array
     let data = currentJson;
     let sheetName = 'Data';
-
     if (!Array.isArray(data) && typeof data === 'object') {
         const keys = Object.keys(data);
         const arrayKey = keys.find(k => Array.isArray(data[k]) && data[k].length > 0);
@@ -595,31 +788,48 @@ function exportToExcel() {
             data = [data];
         }
     }
-
     if (!Array.isArray(data)) data = [data];
     if (data.length === 0) { showToast('No data to export'); return; }
 
-    // Flatten nested objects
-    const flatData = data.map(item => flattenObject(item));
+    const flatData = data.map(item => flattenObject(item)).slice(0, EXPORT_ROW_LIMIT);
     const headers = [...new Set(flatData.flatMap(obj => Object.keys(obj)))];
+    const html = generateStyledExcelHTML(headers, flatData, sheetName, data.length);
+    downloadExcelBlob(html);
+    if (data.length > EXPORT_ROW_LIMIT) {
+        showToast(`Exported first ${EXPORT_ROW_LIMIT} of ${data.length} records`);
+    } else {
+        showToast(`Exported ${flatData.length} records to Excel!`);
+    }
+}
 
-    // Create styled HTML table
-    const html = generateStyledExcelHTML(headers, flatData, sheetName);
+function exportExcelFromWorker(msg) {
+    const { sheetName, headers, rows, totalRows } = msg;
+    if (!rows || rows.length === 0) { showToast('No data to export'); return; }
+    const html = generateStyledExcelHTML(headers, rows, sheetName, totalRows);
+    downloadExcelBlob(html);
+    if (totalRows > EXPORT_ROW_LIMIT) {
+        showToast(`Exported first ${EXPORT_ROW_LIMIT} of ${totalRows} records`);
+    } else {
+        showToast(`Exported ${rows.length} records to Excel!`);
+    }
+}
 
-    // Download as .xls (Excel will open HTML tables)
-    const blob = new Blob([html], { type: 'application/vnd.ms-excel;charset=utf-8' });
+function downloadExcelBlob(html) {
+    const blob = new Blob([html], { type: 'text/html;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
     link.href = url;
-    link.download = `json_export_${new Date().toISOString().slice(0, 10)}.xls`;
+    link.download = `json_export_${new Date().toISOString().slice(0, 10)}.html`;
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
     URL.revokeObjectURL(url);
-    showToast(`Exported ${flatData.length} records to Excel!`);
 }
 
-function generateStyledExcelHTML(headers, data, title) {
+function generateStyledExcelHTML(headers, data, title, totalRecords) {
+    const totalStr = totalRecords != null && totalRecords > data.length
+        ? ` (showing first ${data.length} of ${totalRecords})`
+        : ` - ${data.length} Records`;
     return `
 <!DOCTYPE html>
 <html>
@@ -677,7 +887,7 @@ function generateStyledExcelHTML(headers, data, title) {
     </style>
 </head>
 <body>
-    <div class="title">${escapeHtmlForExcel(title)} - ${data.length} Records</div>
+    <div class="title">${escapeHtmlForExcel(title)}${totalStr}</div>
     <table>
         <thead>
             <tr>
@@ -771,32 +981,81 @@ function escapeCSV(str) {
 }
 
 // ==================== UTILITY FUNCTIONS ====================
-function expandAll() { document.querySelectorAll('.json-toggle.collapsed').forEach(t => t.classList.remove('collapsed')); document.querySelectorAll('.json-children.collapsed').forEach(c => c.classList.remove('collapsed')); document.querySelectorAll('.nested-body.collapsed').forEach(b => { b.classList.remove('collapsed'); b.previousElementSibling.querySelector('.nested-toggle').textContent = '▼'; }); }
-function collapseAll() { document.querySelectorAll('.json-toggle').forEach(t => t.classList.add('collapsed')); document.querySelectorAll('.json-children').forEach(c => c.classList.add('collapsed')); document.querySelectorAll('.nested-body').forEach(b => { b.classList.add('collapsed'); b.previousElementSibling.querySelector('.nested-toggle').textContent = '▶'; }); }
+function expandAll() {
+    document.querySelectorAll('.json-toggle.collapsed').forEach(t => t.classList.remove('collapsed'));
+    document.querySelectorAll('.json-children.collapsed').forEach(c => {
+        c.classList.remove('collapsed');
+        if (c.dataset.path) {
+            const toggle = c.closest('.json-item')?.querySelector('.json-toggle');
+            if (toggle) toggle.textContent = '▼';
+        }
+    });
+    document.querySelectorAll('.nested-body.collapsed').forEach(b => { b.classList.remove('collapsed'); b.previousElementSibling.querySelector('.nested-toggle').textContent = '▼'; });
+}
+function collapseAll() {
+    document.querySelectorAll('.json-toggle').forEach(t => t.classList.add('collapsed'));
+    document.querySelectorAll('.json-children').forEach(c => {
+        c.classList.add('collapsed');
+        if (c.dataset.path) {
+            const toggle = c.closest('.json-item')?.querySelector('.json-toggle');
+            if (toggle) toggle.textContent = '▶';
+        }
+    });
+    document.querySelectorAll('.nested-body').forEach(b => { b.classList.add('collapsed'); b.previousElementSibling.querySelector('.nested-toggle').textContent = '▶'; });
+}
 
-function handleFileUpload(event) {
+async function handleFileUpload(event) {
     const file = event.target.files[0];
     if (!file) return;
-    const reader = new FileReader();
-    reader.onload = (e) => { jsonInput.value = e.target.result; parseAndRender(); };
-    reader.onerror = () => { showError(new Error('Failed to read file')); };
-    reader.readAsText(file);
+    try {
+        const text = await file.text();
+        if (file.size > 5 * 1024 * 1024) {
+            jsonInput.value = '';
+            showToast(`Loaded ${Math.round(file.size / 1024 / 1024)}MB file (not shown in textarea)`);
+            worker.postMessage({ type: 'LOAD', text });
+        } else {
+            jsonInput.value = text;
+            parseAndRender();
+        }
+    } catch (err) {
+        showError(new Error('Failed to read file'));
+    }
     event.target.value = '';
 }
 
 function formatInput() {
     const input = jsonInput.value.trim();
-    if (!input) return;
-    try { const parsed = JSON.parse(input); jsonInput.value = JSON.stringify(parsed, null, 2); parseAndRender(); }
-    catch (error) { showError(error); }
+    if (!input && !lazyMode) {
+        showToast('Paste or load JSON first to format');
+        return;
+    }
+    showToast('Formatting…');
+    worker.postMessage(input ? { type: 'FORMAT', text: input } : { type: 'FORMAT' });
 }
 
-function clearAll() { jsonInput.value = ''; showPlaceholder(); statsElement.innerHTML = ''; errorMessage.classList.remove('visible'); currentJson = null; }
+function clearAll() {
+    jsonInput.value = '';
+    showPlaceholder();
+    statsElement.innerHTML = '';
+    errorMessage.classList.remove('visible');
+    currentJson = null;
+    lazyMode = false;
+    worker.postMessage({ type: 'RESET' });
+}
 
 async function copyToClipboard() {
+    if (lazyMode) {
+        pendingCopy = true;
+        worker.postMessage({ type: 'GET_FULL' });
+        return;
+    }
     if (!currentJson) return;
-    try { await navigator.clipboard.writeText(JSON.stringify(currentJson, null, 2)); showToast('Copied to clipboard!'); }
-    catch (error) { showToast('Failed to copy'); }
+    try {
+        await navigator.clipboard.writeText(JSON.stringify(currentJson, null, 2));
+        showToast('Copied to clipboard!');
+    } catch (error) {
+        showToast('Failed to copy');
+    }
 }
 
 function showToast(message) { toast.textContent = message; toast.classList.add('visible'); setTimeout(() => { toast.classList.remove('visible'); }, 2000); }

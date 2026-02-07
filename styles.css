@@ -511,6 +511,18 @@ body {
     color: var(--text-muted);
 }
 
+/* Lazy tree: Load more button inside tree */
+.json-line .load-more-btn {
+    margin-left: var(--spacing-md);
+    margin-top: var(--spacing-xs);
+    font-size: 0.75rem;
+}
+
+.json-line .load-more-btn:disabled {
+    opacity: 0.7;
+    cursor: not-allowed;
+}
+
 /* ==========================================
    Toast Notification
    ========================================== */
